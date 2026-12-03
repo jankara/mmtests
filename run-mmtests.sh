@@ -91,6 +91,8 @@ usage() {
 	echo "   --mount-only  Only mount test disk."
 	echo "   --no-mount    Don't mount test disk."
 	echo "   --server-mode Run as the server side of a client/server benchmark (started by the client)."
+	echo "   --continue    Continue a run interrupted by a reboot requested due to MMTEST_BOOTS."
+	echo "   --ignore-boots Ignore MMTEST_BOOTS, run all iterations in a single boot."
 	echo "-h|--help        Prints this help."
 }
 
@@ -99,11 +101,12 @@ usage() {
 # sequence of tests. The server run must not start a server run of its own.
 apply_server_mode() {
 	[ "$SERVER_MODE" != "yes" ] && return
-	if [ "$MMTESTS_SERVER_TESTS" = "" -o "$MMTESTS_SERVER_ITERATIONS" = "" ]; then
+	if [ "$MMTESTS_SERVER_TESTS" = "" -o "$MMTESTS_SERVER_ITERATIONS" = "" -o "$MMTESTS_SERVER_BOOTS" = "" ]; then
 		die "--server-mode can be used only by a client starting its server side"
 	fi
 	export MMTESTS=$MMTESTS_SERVER_TESTS
 	export MMTEST_ITERATIONS=$MMTESTS_SERVER_ITERATIONS
+	export MMTEST_BOOTS=$MMTESTS_SERVER_BOOTS
 	unset REMOTE_SERVER_HOST
 }
 
@@ -155,6 +158,8 @@ start_server_run() {
 	fi
 	[ "$FORCE_PERFORMANCE_SETUP" = "yes" ] && args+=" --performance"
 	[ "$NOMOUNT" = "true" ] && args+=" --no-mount"
+	[ "$CONTINUE_RUN" = "yes" ] && args+=" --continue"
+	[ "$IGNORE_BOOTS" = "yes" ] && args+=" --ignore-boots"
 
 	echo Starting server side run-mmtests.sh on $REMOTE_SERVER_HOST
 	# Do not break a server run of another client that is still active
@@ -167,6 +172,7 @@ start_server_run() {
 	# wait for each other forever. Do not rely on the server's config.
 	settings="MMTESTS_SERVER_TESTS='$(echo $MMTESTS)'"
 	settings+=" MMTESTS_SERVER_ITERATIONS=$MMTEST_ITERATIONS"
+	settings+=" MMTESTS_SERVER_BOOTS=$MMTEST_BOOTS"
 	# Record the pid before exec so that the run can be aborted at any time
 	$SERVER_SSH \
 		"cd $SCRIPTDIR && echo \$\$ > $MMTESTS_SERVER_CTL/pid && exec env $settings ./run-mmtests.sh $args $RUNNAME" \
@@ -234,7 +240,74 @@ finish_server_run() {
 	rc=$?
 	SERVER_RUN_PID=
 	mmtests_activity_log "run-mmtests: server run end :: $REMOTE_SERVER_HOST $rc"
-	copy_server_logs 0 $((MMTEST_ITERATIONS-1))
+	copy_server_logs $START_ITERATION $((END_ITERATION-1))
+	if [ "$INTERRUPT_COUNT" -eq 0 -a "$1" != "abort" ]; then
+		local server_last=`tail -n 1 $SHELLPACK_LOG_RUNBASE/server-mmtests-activity`
+		local expected="status ::"
+		if [ $END_ITERATION -lt $MMTEST_ITERATIONS ]; then
+			expected="reboot-request :: boot $((CURRENT_BOOT + 1))/$MMTEST_BOOTS iteration $((END_ITERATION + 1))/$MMTEST_ITERATIONS"
+		fi
+		if [[ "$server_last" != *"$expected"* ]]; then
+			echo "WARNING: Server run on $REMOTE_SERVER_HOST ended with '$server_last', expected '$expected'"
+			mmtests_activity_log "run-mmtests: server run mismatch :: $server_last"
+		fi
+	fi
+}
+
+# Set RUN_ARGS to the arguments of this run in a canonical form
+set_run_args() {
+	local config
+
+	RUN_ARGS=()
+	[ "$SERVER_MODE" = "yes" ] && RUN_ARGS+=( --server-mode )
+	for config in "${CONFIGS[@]}"; do
+		RUN_ARGS+=( --config "$config" )
+	done
+	[ "$FORCE_RUN_MONITOR" = "yes" ] && RUN_ARGS+=( --run-monitor )
+	[ "$FORCE_RUN_MONITOR" = "no" ] && RUN_ARGS+=( --no-monitor )
+	[ "$FORCE_PERFORMANCE_SETUP" = "yes" ] && RUN_ARGS+=( --performance )
+	[ "$NOMOUNT" = "true" ] && RUN_ARGS+=( --no-mount )
+	[ "$IGNORE_BOOTS" = "yes" ] && RUN_ARGS+=( --ignore-boots )
+	RUN_ARGS+=( "$RUNNAME" )
+}
+
+die_args_mismatch() {
+	die "--continue: arguments do not match the ones run $RUNNAME was started with:$(printf ' %q' "${RECORDED_ARGS[@]}")"
+}
+
+# Take over the arguments stored in RECORDED_ARGS. The ones given on the
+# command line are optional but have to match the stored ones.
+restore_run_args() {
+	local server_mode monitor performance nomount
+	local configs=()
+
+	set -- "${RECORDED_ARGS[@]}"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--server-mode)	server_mode=yes ;;
+		--config)	configs+=( "$2" ); shift ;;
+		--run-monitor)	monitor=yes ;;
+		--no-monitor)	monitor=no ;;
+		--performance)	performance=yes ;;
+		--no-mount)	nomount=true ;;
+		esac
+		shift
+	done
+
+	# DEFAULT_CONFIG is empty if --config was used
+	if [ "$SERVER_MODE" != "$server_mode" ] ||
+	   [ "$DEFAULT_CONFIG" = "" -a "$(printf '%q ' "${CONFIGS[@]}")" != "$(printf '%q ' "${configs[@]}")" ] ||
+	   [ "$FORCE_RUN_MONITOR" != "" -a "$FORCE_RUN_MONITOR" != "$monitor" ] ||
+	   [ "$FORCE_PERFORMANCE_SETUP" = "yes" -a "$performance" != "yes" ] ||
+	   [ "$NOMOUNT" = "true" -a "$nomount" != "true" ]; then
+		die_args_mismatch
+	fi
+
+	CONFIGS=( "${configs[@]}" )
+	export FORCE_RUN_MONITOR=$monitor
+	export FORCE_PERFORMANCE_SETUP=$performance
+	NOMOUNT=$nomount
+	set_run_args
 }
 
 # For `getopt`, which is needed *now*!
@@ -242,7 +315,7 @@ install-depends util-linux
 
 # Parse command-line arguments
 ARGS=`getopt -o pmnc:bh --long performance,help,run-monitor,no-monitor,config: \
-			--long build-only,mount-only,no-mount,server-mode \
+			--long build-only,mount-only,no-mount,server-mode,continue,ignore-boots \
 			-n run-mmtests -- "$@"`
 declare -a CONFIGS
 export CONFIGS
@@ -286,6 +359,14 @@ while true; do
 			MOUNTONLY=true
 			shift
 			;;
+		--continue)
+			CONTINUE_RUN=yes
+			shift
+			;;
+		--ignore-boots)
+			export IGNORE_BOOTS=yes
+			shift
+			;;
 		--)
 			break
 			;;
@@ -300,6 +381,10 @@ done
 if ! [ -z $DEFAULT_CONFIG ]; then
 	CONFIGS=( "$DEFAULT_CONFIG" )
 fi
+# The run can be continued from a different directory
+for i in "${!CONFIGS[@]}"; do
+	CONFIGS[$i]=$(realpath -sm -- "${CONFIGS[$i]}")
+done
 
 # Take the unparsed option as the parameter
 shift
@@ -315,6 +400,13 @@ if [ "$SERVER_MODE" = "yes" ] && ( $BUILDONLY || [ "$MOUNTONLY" = "true" ] ); th
 	echo "ERROR: --server-mode cannot be combined with --build-only or --mount-only"
 	exit -1
 fi
+
+if [ "$CONTINUE_RUN" = "yes" ] && ( $BUILDONLY || [ "$MOUNTONLY" = "true" ] || [ "$IGNORE_BOOTS" = "yes" ] ); then
+	echo "ERROR: --continue cannot be combined with --build-only, --mount-only, or --ignore-boots"
+	exit -1
+fi
+
+set_run_args
 
 # Remove stale bash_arrays file
 rm -f $SCRIPTDIR/bash_arrays
@@ -338,9 +430,28 @@ export SHELLPACK_ADDON=$SCRIPTDIR/shellpack_src/addon
 # Required in get_numa_details when importing config
 install-depends numactl
 
+if [ "$CONTINUE_RUN" = "yes" ]; then
+	CONTINUE_ACTIVITY="$SHELLPACK_LOG_BASE/$RUNNAME/mmtests-activity"
+	if [ -f "$CONTINUE_ACTIVITY" ]; then
+		mmtests_recorded_args "$CONTINUE_ACTIVITY" ||
+			die "--continue: no arguments stored in $CONTINUE_ACTIVITY"
+		restore_run_args
+	else
+		# Config is needed to mount LOGDISK_PARTITION. Arguments are
+		# checked once it is mounted.
+		echo "$CONTINUE_ACTIVITY not found, using arguments from the command line"
+	fi
+fi
+
 # Import MMTests configuration files
 import_configs
 apply_server_mode
+mmtests_validate_boots
+if [ $MMTEST_BOOTS -gt 1 ]; then
+	if [ "$LOGDISK_FILESYSTEM" = "tmpfs" ] || [[ "$LOGDISK_PARTITION" == /dev/ram* ]]; then
+		die "MMTEST_BOOTS > 1 requires logs to survive reboot, LOGDISK on tmpfs or ramdisk is not supported"
+	fi
+fi
 
 # Create directories that must exist
 cd $SHELLPACK_TOPLEVEL
@@ -358,7 +469,7 @@ if [ "$LOGDISK_PARTITION" != "" ]; then
 		modprobe brd
 	fi
 
-	if [ "$LOGDISK_FILESYSTEM" != "" -a "$LOGDISK_FILESYSTEM" != "tmpfs" ]; then
+	if [ "$CONTINUE_RUN" != "yes" -a "$LOGDISK_FILESYSTEM" != "" -a "$LOGDISK_FILESYSTEM" != "tmpfs" ]; then
 		echo Formatting log disk: $LOGDISK_FILESYSTEM
 		mkfs.$LOGDISK_FILESYSTEM $LOGDISK_MKFS_PARAM $LOGDISK_PARTITION
 		if [ $? -ne 0 ]; then
@@ -372,6 +483,24 @@ if [ "$LOGDISK_PARTITION" != "" ]; then
 		mount -t $LOGDISK_FILESYSTEM $LOGDISK_PARTITION $SHELLPACK_LOG_BASE || exit
 	else
 		mount -t $LOGDISK_FILESYSTEM $LOGDISK_PARTITION $SHELLPACK_LOG_BASE -o $LOGDISK_MOUNT_ARGS || exit
+	fi
+fi
+
+# Check state of the run being continued after a reboot
+if [ "$CONTINUE_RUN" = "yes" ]; then
+	if [ ! -f "$CONTINUE_ACTIVITY" ]; then
+		die "--continue: $CONTINUE_ACTIVITY does not exist"
+	fi
+	if ! mmtests_pending_reboot "$CONTINUE_ACTIVITY"; then
+		die "--continue: run $RUNNAME has no pending reboot request, it is either finished or aborted"
+	fi
+	if ! mmtests_recorded_args "$CONTINUE_ACTIVITY" ||
+	   [ "$(printf '%q ' "${RUN_ARGS[@]}")" != "$(printf '%q ' "${RECORDED_ARGS[@]}")" ]; then
+		die_args_mismatch
+	fi
+	if ! mmtests_boots_config "$CONTINUE_ACTIVITY" ||
+	   [ "$RECORDED_ITERATIONS" != "$MMTEST_ITERATIONS" -o "$RECORDED_BOOTS" != "$MMTEST_BOOTS" ]; then
+		die "--continue: run $RUNNAME was started with MMTEST_ITERATIONS=$RECORDED_ITERATIONS MMTEST_BOOTS=$RECORDED_BOOTS but config now has MMTEST_ITERATIONS=$MMTEST_ITERATIONS MMTEST_BOOTS=$MMTEST_BOOTS"
 	fi
 fi
 
@@ -429,6 +558,7 @@ if [ "$MMTESTS_LIMIT_CPUS" != "" ]; then
 	echo Reimporting configs
 	import_configs
 	apply_server_mode
+	mmtests_validate_boots
 fi
 
 # Check monitoring
@@ -506,11 +636,30 @@ fi
 install_numad
 install_tuned
 
-MMTEST_ITERATIONS=${MMTEST_ITERATIONS:-1}
 export SHELLPACK_LOG_RUNBASE=$SHELLPACK_LOG_BASE/$RUNNAME
-# Delete old runs
-rm -rf $SHELLPACK_LOG_RUNBASE &>/dev/null
-mkdir -p $SHELLPACK_LOG_RUNBASE
+export MMTESTS_ACTIVITY="$SHELLPACK_LOG_RUNBASE/mmtests-activity"
+if [ "$CONTINUE_RUN" = "yes" ]; then
+	CURRENT_BOOT=$CONTINUE_BOOT
+	# START_ITERATION is 0 based while iteration numbers written to
+	# activity log we got them from are 1 based. Fixup the difference.
+	START_ITERATION=$((CONTINUE_ITERATION - 1))
+else
+	# Delete old runs
+	rm -rf $SHELLPACK_LOG_RUNBASE &>/dev/null
+	mkdir -p $SHELLPACK_LOG_RUNBASE
+	mmtests_activity_log "run-mmtests: Boots config :: iterations $MMTEST_ITERATIONS boots $MMTEST_BOOTS"
+	mmtests_activity_log "run-mmtests: Cmdline :: $(printf '%q ' "${RUN_ARGS[@]}")"
+	CURRENT_BOOT=1
+	START_ITERATION=0
+fi
+if [ "$IGNORE_BOOTS" = "yes" ]; then
+	# Run all remaining iterations in this boot
+	END_ITERATION=$MMTEST_ITERATIONS
+	SEGMENT_BOOTS=$CURRENT_BOOT
+else
+	END_ITERATION=$(mmtests_boot_last_iteration $MMTEST_ITERATIONS $MMTEST_BOOTS $CURRENT_BOOT)
+	SEGMENT_BOOTS=$MMTEST_BOOTS
+fi
 
 mmtests_wait_token "mmtests_start"
 
@@ -523,10 +672,12 @@ fi
 
 call_user_hooks init
 
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+mmtests_activity_log "run-mmtests: Boot $CURRENT_BOOT/$SEGMENT_BOOTS start :: iterations $((START_ITERATION + 1))-$END_ITERATION boot_id $BOOT_ID"
+
 start_server_run
 
-export MMTESTS_ACTIVITY="$SHELLPACK_LOG_RUNBASE/mmtests-activity"
-for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERATION++ )); do
+for (( MMTEST_ITERATION = START_ITERATION; MMTEST_ITERATION < END_ITERATION; MMTEST_ITERATION++ )); do
 	export SHELLPACK_LOG=$SHELLPACK_LOG_RUNBASE/iter-$MMTEST_ITERATION
 	export SHELLPACK_ACTIVITY="$SHELLPACK_LOG/tests-activity"
 	mkdir -p $SHELLPACK_LOG
@@ -740,6 +891,7 @@ for (( MMTEST_ITERATION = 0; MMTEST_ITERATION < $MMTEST_ITERATIONS; MMTEST_ITERA
 		teststate_log "raid-create :: $((RAID_CREATE_END-RAID_CREATE_START))"
 	fi
 	sysstate_log_basic_info
+	teststate_log "boot :: $CURRENT_BOOT/$SEGMENT_BOOTS $BOOT_ID"
 	collect_hardware_info
 	collect_kernel_info
 	collect_sysconfig_info
@@ -957,6 +1109,23 @@ if [ "$MMTESTS_FORCE_DATE" != "" ]; then
 	killall -CONT ntpd
 fi
 
+mmtests_activity_log "run-mmtests: Boot $CURRENT_BOOT/$SEGMENT_BOOTS end"
+if [ "$INTERRUPT_COUNT" -eq 0 -a $END_ITERATION -lt $MMTEST_ITERATIONS ]; then
+	mmtests_activity_log "reboot-request :: boot $((CURRENT_BOOT + 1))/$MMTEST_BOOTS iteration $((END_ITERATION + 1))/$MMTEST_ITERATIONS"
+	CONTINUE_CMD="./run-mmtests.sh --continue"
+	if [ "$LOGDISK_PARTITION" != "" ]; then
+		# Stored arguments cannot be read until the log disk is mounted
+		CONTINUE_CMD+=$(printf ' %q' "${RUN_ARGS[@]}")
+	else
+		CONTINUE_CMD+=$(printf ' %q' "$RUNNAME")
+	fi
+	echo
+	echo "MMTEST_BOOTS: iterations $((START_ITERATION + 1))-$END_ITERATION of $MMTEST_ITERATIONS complete (boot $CURRENT_BOOT/$MMTEST_BOOTS)."
+	echo "Reboot the machine and then run:"
+	echo "  cd $SCRIPTDIR && $CONTINUE_CMD"
+	exit $EXIT_CODE
+fi
+
 activity_log "run-mmtests: End"
 mmtests_activity_log "status :: $EXIT_CODE"
 exit $EXIT_CODE
@@ -981,6 +1150,8 @@ run-mmtests B<[options]> test-name
      --mount-only	Only mount test disk
      --no-mount		Don't mount test disk
      --server-mode	Run as the server side of a client/server benchmark (started by the client)
+     --continue		Continue a run interrupted by a reboot requested due to MMTEST_BOOTS
+     --ignore-boots	Ignore MMTEST_BOOTS, run all iterations in a single boot
  -h, --help		Print this help
 
 =head1 DESCRIPTION
@@ -993,6 +1164,15 @@ When REMOTE_SERVER_HOST is set, run-mmtests.sh starts run-mmtests.sh
 --server-mode on the server, which prepares the server and runs monitors
 for every test while the client runs the benchmark. The --server-mode
 option is not meant to be used directly.
+
+When MMTEST_BOOTS is set in the configuration, MMTests can spread the
+requested MMTEST_ITERATIONS over several machine boots. At each boot
+boundary, execution pauses and records a reboot-request in the activity log.
+After rebooting the machine, the run can be resumed using the --continue
+option with the same test-name. Other arguments are restored from the activity
+log and if specified, they have to match the original ones. All arguments are
+needed when LOGDISK_PARTITION is used. Alternatively, --ignore-boots can be used to
+force all iterations to run in a single boot.
 
 The B<test-name> can be anything and only specifies the name of the
 directory under B<work/log> so uniquely identify the test. An obvious
