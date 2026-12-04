@@ -852,6 +852,27 @@ function mmtests_server_init() {
 # of client/server benchmarks. Only one such run per server at a time.
 MMTESTS_SERVER_CTL=/tmp/mmtests-server
 
+function server_is_local()
+{
+	local name
+
+	case "$REMOTE_SERVER_HOST" in
+	localhost|localhost.*|127.*|::1)
+		return 0
+		;;
+	esac
+	[[ "$(cat /etc/machine-id)" == "$($SERVER_SSH cat /etc/machine-id)" ]] && return 0
+	return 1
+}
+
+function server_run_enabled()
+{
+	[ "$REMOTE_SERVER_HOST" = "" ] && return 1
+	[ "$SERVER_MODE" = "yes" ] && return 1
+	server_is_local && return 1
+	return 0
+}
+
 function create_random_file() {
 	SIZE=$1
 	OUTPUT=$2
